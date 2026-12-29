@@ -241,6 +241,8 @@ impl Main {
             Some(Route::Code(location)) => self.load_code(&location, false, cx),
             Some(Route::Repo(name)) => self.load_repo_tab(&name, false, cx),
             Some(Route::Notification(note)) => self.open_notification(*note, cx),
+            Some(Route::Commit(repo, sha)) => self.load_commit(&repo, &sha, false, cx),
+            Some(Route::Discussion(..)) => {}
             None => {}
         }
     }
@@ -248,6 +250,7 @@ impl Main {
     /// ⌘R: read everything on show again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.refresh(true, cx);
+        self.forget();
         match self.location.selection.clone() {
             Selection::Repo(name) => self.load_repo_tab(&name, true, cx),
             Selection::Project(id) => self.load_project(&id, true, cx),
@@ -263,6 +266,8 @@ impl Main {
             Some(Route::Run(run)) => self.load_run(&run, true, cx),
             Some(Route::Code(location)) => self.load_code(&location, true, cx),
             Some(Route::Repo(name)) => self.load_repo_tab(&name, true, cx),
+            Some(Route::Commit(repo, sha)) => self.load_commit(&repo, &sha, true, cx),
+            Some(Route::Discussion(..)) => {}
             _ => {}
         }
     }
@@ -274,6 +279,11 @@ impl Main {
             return;
         }
         entry.loading = true;
+        let known = entry.value.as_ref().map(|d| d.item.clone());
+        let listed = self.store.commits.contains_key(&format!("pr:{id}"));
+        if let (true, true, Some(item)) = (again, listed, known) {
+            self.load_pull_commits(&item, true, cx);
+        }
         let (id, key) = (id.to_string(), id.to_string());
         self.fetch(
             cx,
@@ -286,6 +296,71 @@ impl Main {
                 this.store.details.entry(key).or_default().finish(result);
                 cx.notify();
             },
+        );
+    }
+
+    pub fn history_branch(&self, repo: &str) -> String {
+        self.store
+            .picked_branch
+            .get(repo)
+            .cloned()
+            .or_else(|| self.store.repo_or_stub(repo).default_branch)
+            .unwrap_or_else(|| "HEAD".into())
+    }
+
+    pub fn load_history_of(
+        &mut self,
+        repo: &str,
+        branch: &str,
+        again: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("repo:{repo}:{branch}");
+        let pages = self.store.commit_pages.get(&key).copied().unwrap_or(1);
+        let (repo, branch) = (repo.to_string(), branch.to_string());
+        self.load_commits(key, again, cx, move |c| c.history(&repo, &branch, pages));
+    }
+
+    pub fn load_pull_commits(&mut self, item: &WorkItem, again: bool, cx: &mut Context<Self>) {
+        let (key, item) = (format!("pr:{}", item.id), item.clone());
+        self.load_commits(key, again, cx, move |c| c.pull_commits(&item));
+    }
+
+    fn load_commits(
+        &mut self,
+        key: String,
+        again: bool,
+        cx: &mut Context<Self>,
+        read: impl FnOnce(&Client) -> Result<Vec<Commit>, Error> + Send + 'static,
+    ) {
+        if self.client.is_none() {
+            return;
+        }
+        let entry = self.store.commits.entry(key.clone()).or_default();
+        if entry.loading || (entry.value.is_some() && !again) {
+            return;
+        }
+        entry.loading = true;
+        self.fetch(cx, read, move |this, result, _| {
+            this.store.commits.entry(key).or_default().finish(result)
+        });
+    }
+
+    pub fn load_commit(&mut self, repo: &str, sha: &str, again: bool, cx: &mut Context<Self>) {
+        if self.client.is_none() {
+            return;
+        }
+        let key = format!("{repo}:{sha}");
+        let entry = self.store.commit.entry(key.clone()).or_default();
+        if entry.loading || (entry.value.is_some() && !again) {
+            return;
+        }
+        entry.loading = true;
+        let (repo, sha) = (repo.to_string(), sha.to_string());
+        self.fetch(
+            cx,
+            move |c| c.commit_detail(&repo, &sha),
+            move |this, result, _| this.store.commit.entry(key).or_default().finish(result),
         );
     }
 
@@ -341,7 +416,12 @@ impl Main {
                 let since = self.store.inbox.fetched_at;
                 items
                     .iter()
-                    .filter(|n| n.unread && n.alertable() && n.updated_at > since)
+                    .filter(|n| {
+                        !self.store.personal.snoozed.contains_key(&n.id)
+                            && n.unread
+                            && n.alertable()
+                            && n.updated_at > since
+                    })
                     .take(3)
                     .cloned()
                     .collect()
@@ -503,6 +583,12 @@ impl Main {
     pub fn load_history(&mut self, key: HistoryKey, again: bool, cx: &mut Context<Self>) {
         if self.demo {
             let found = crate::demo::history(&key);
+            for item in &found.items {
+                self.store
+                    .details
+                    .entry(item.id.clone())
+                    .or_insert_with(|| Load::ready(crate::demo::detail(item)));
+            }
             self.store.history.insert(key, Load::ready(found));
             return;
         }
@@ -591,6 +677,10 @@ impl Main {
                 }
                 self.load_code(&location, again, cx);
             }
+            RepoTab::Commits => {
+                let branch = self.history_branch(&name);
+                self.load_history_of(&name, &branch, again, cx);
+            }
             RepoTab::PullRequests | RepoTab::Issues => {
                 if let Some(key) = self.repo_list_key(&name, tab == RepoTab::Issues) {
                     return self.load_history(key, again, cx);
@@ -604,10 +694,11 @@ impl Main {
                 load!(workflows, |c: &Client, repo: &str| c.workflows(repo));
                 load!(runs, |c: &Client, repo: &str| c.runs(repo, 30));
             }
+            // These read what they show when they draw it.
+            RepoTab::Discussions | RepoTab::Security | RepoTab::Branches | RepoTab::Settings => {}
             RepoTab::Releases => {
                 load!(releases, |c: &Client, repo: &str| c.releases(repo));
-                // For how each release's build went.
-                load!(runs, |c: &Client, repo: &str| c.runs(repo, 30));
+                load!(builds, |c: &Client, repo: &str| c.builds(repo));
             }
         }
     }
@@ -728,7 +819,11 @@ impl Main {
             return;
         }
         let data = self.store.run_data.entry(run.id).or_default();
-        if data.jobs.loading || (data.jobs.value.is_some() && !again) {
+        if data.jobs.loading
+            || (data.jobs.value.is_some()
+                && !again
+                && !data.run.as_ref().is_some_and(|r| r.state().active()))
+        {
             return;
         }
         data.jobs.loading = true;
@@ -980,8 +1075,9 @@ impl Main {
         self.pictures.insert(login.into(), Picture::Loading);
         let login = login.to_string();
         cx.spawn(async move |this, cx| {
-            let url = crate::github::picture_url(&login)
-                .unwrap_or_else(|| format!("https://github.com/{login}.png?size=64"));
+            let url = crate::github::picture_url(&login).unwrap_or_else(|| {
+                format!("https://{}/{login}.png?size=64", crate::github::web_host())
+            });
             let found = cx
                 .background_executor()
                 .spawn(async move { crate::github_picture(&url) })

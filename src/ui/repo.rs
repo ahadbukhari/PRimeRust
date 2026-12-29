@@ -94,6 +94,7 @@ impl Main {
                     .child(div().flex_1().min_w_0().child(title(name)))
                     .when(repo.private, |d| d.child(chip("Private", None)))
                     .when(repo.archived, |d| d.child(chip("Archived", Some(t.amber))))
+                    .children(self.repo_buttons(name, cx))
                     .child(invite)
                     .child(open),
             )
@@ -112,7 +113,13 @@ impl Main {
                 .collect::<Vec<_>>()
                 .join(" · "),
             ))
-            .child(div().flex().child(tabs));
+            .child(
+                div()
+                    .id("repo-tabs-row")
+                    .flex()
+                    .overflow_x_scroll()
+                    .child(tabs),
+            );
         let body = match tab {
             RepoTab::Code => {
                 let mut location = CodeLocation::root(repo);
@@ -124,8 +131,13 @@ impl Main {
             RepoTab::PullRequests | RepoTab::Issues => {
                 self.repo_items(name, tab == RepoTab::Issues, window, cx)
             }
+            RepoTab::Commits => self.history_tab(name, cx),
             RepoTab::Actions => self.actions_tab(name, cx),
             RepoTab::Releases => self.releases_tab(name, cx),
+            RepoTab::Discussions => self.discussions_tab(name, cx),
+            RepoTab::Security => self.security_tab(name, cx),
+            RepoTab::Branches => self.branches_tab(name, cx),
+            RepoTab::Settings => self.settings_tab(name, cx),
         };
         card()
             .flex_1()
@@ -149,7 +161,7 @@ impl Main {
 
     // Code
 
-    fn branch_picker(&mut self, location: &CodeLocation, cx: &mut Context<Self>) -> Div {
+    pub(super) fn branch_picker(&mut self, location: &CodeLocation, cx: &mut Context<Self>) -> Div {
         let name = location.repo.full_name.clone();
         let branches: Vec<String> = self
             .store
@@ -179,6 +191,7 @@ impl Main {
                             **top = to.clone();
                         }
                         this.load_code(&to, false, cx);
+                        this.load_repo_tab(&repo, false, cx);
                         this.save_workspace();
                     })
                 })
@@ -260,8 +273,11 @@ impl Main {
             .gap(px(10.))
             .child(picker)
             .child(crumbs)
+            .children(self.code_tools(location, cx))
             .child(web);
-        let body = if location.directory {
+        let body = if let Some(query) = self.searching(location).filter(|_| location.directory) {
+            self.search_results(location, &query, cx)
+        } else if location.directory {
             self.folder_view(location, cx)
         } else {
             self.file_view(location, cx)
@@ -429,7 +445,7 @@ impl Main {
                 },
             )
         });
-        let preview = is_markdown(&location.path).then(|| {
+        let preview = (is_markdown(&location.path) && !self.blame).then(|| {
             self.segments(
                 "file-mode",
                 &[(true, "Preview"), (false, "Code")],
@@ -448,7 +464,7 @@ impl Main {
             .child(div().flex_1())
             .children(preview)
             .children(copy);
-        let body: AnyElement =
+        let shown: AnyElement =
             if let Some(data) = file
                 .image
                 .as_ref()
@@ -505,6 +521,10 @@ impl Main {
             } else {
                 muted("This file can’t be shown here. Open it on GitHub.").into_any_element()
             };
+        let body = match &file.text {
+            Some(text) if self.blame => self.blame_view(location, text, cx).into_any_element(),
+            _ => shown,
+        };
         panel().child(bar).child(body).into_any_element()
     }
 
@@ -692,6 +712,30 @@ impl Main {
     // Actions
 
     fn actions_tab(&mut self, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        let section = self.actions_section;
+        let sections = self.segments(
+            "actions-section",
+            &[
+                (0u8, "Runs"),
+                (1, "Secrets"),
+                (2, "Variables"),
+                (3, "Caches"),
+            ],
+            section,
+            cx,
+            |this, section, _, _| this.actions_section = section,
+        );
+        let sections = div().flex().child(sections);
+        if section != 0 {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(10.))
+                .child(sections)
+                .child(self.actions_admin(name, section, cx))
+                .into_any_element();
+        }
         let t = th();
         let data = self.store.repo.get(name);
         let workflows: Vec<Workflow> = data
@@ -739,12 +783,59 @@ impl Main {
             cx,
         );
 
+        let branch = self
+            .store
+            .repo_or_stub(name)
+            .default_branch
+            .unwrap_or_else(|| "HEAD".into());
         let run_rows: Vec<AnyElement> = workflows
             .iter()
             .enumerate()
             .filter(|(_, w)| w.state == "active")
             .map(|(index, workflow)| {
                 let (repo, workflow) = (name.to_string(), workflow.clone());
+                if self.demo && workflow.id == 2 {
+                    return muted("Release · Automatic only")
+                        .p(px(7.))
+                        .into_any_element();
+                }
+                if self.menu == Some("run-workflow") && !self.demo {
+                    let (r, p, b) = (repo.clone(), workflow.path.clone(), branch.clone());
+                    let key = format!("manual:{r}:{b}:{p}");
+                    // Bound concurrent reads on repositories with many workflows.
+                    if self
+                        .store
+                        .data
+                        .iter()
+                        .filter(|(k, v)| k.starts_with("manual:") && v.loading)
+                        .count()
+                        >= 4
+                        && self.store.data.get(&key).is_none_or(|v| v.value.is_none())
+                    {
+                        return muted(format!("{} · Checking…", workflow.name))
+                            .p(px(7.))
+                            .into_any_element();
+                    }
+                    let (manual, error) = self.want(&key, cx, move |c| {
+                        Ok(serde_json::json!(crate::dispatch::inputs(
+                            &c.workflow_source(&p, &r, &b)?
+                        )
+                        .is_some()))
+                    });
+                    if manual == Some(false.into()) || manual.is_none() && error.is_none() {
+                        return muted(format!(
+                            "{} · {}",
+                            workflow.name,
+                            if manual.is_none() {
+                                "Checking…"
+                            } else {
+                                "Automatic only"
+                            }
+                        ))
+                        .p(px(7.))
+                        .into_any_element();
+                    }
+                }
                 self.menu_row(
                     ("dispatch", index),
                     false,
@@ -796,6 +887,7 @@ impl Main {
             .flex_col()
             .flex_none()
             .gap(px(10.))
+            .child(sections)
             .child(bar)
             .children(error.map(|e| problem(&e)))
             .child(table)
@@ -811,7 +903,7 @@ impl Main {
             .store
             .repo
             .get(name)
-            .and_then(|r| r.runs.value.clone())
+            .and_then(|r| r.builds.value.clone().or_else(|| r.runs.value.clone()))
             .unwrap_or_default()
             .into_iter()
             .filter(|r| r.event == "release")
@@ -819,6 +911,33 @@ impl Main {
         let releases = load.and_then(|l| l.value.clone());
         let error = load.and_then(|l| l.error.clone());
         let repo = name.to_string();
+        let mut history = Vec::new();
+        for (index, run) in builds.iter().cloned().enumerate() {
+            let label = format!(
+                "{} · #{} · {}",
+                run.head_branch.as_deref().unwrap_or("Release"),
+                run.run_number,
+                run.state().label()
+            );
+            history.push(self.menu_row(
+                ("build-history", index),
+                false,
+                label,
+                cx,
+                move |this, _, cx| this.open(Route::Run(Box::new(run.clone())), cx),
+            ));
+        }
+        let builds_error = self
+            .store
+            .repo
+            .get(name)
+            .and_then(|r| r.builds.error.clone());
+        let history = self.drop_down(
+            "release-history",
+            Btn::new(format!("Release builds ({})", history.len())).enabled(!history.is_empty()),
+            history,
+            cx,
+        );
         let new = self.button(
             "new-release",
             Btn::new("Draft a new release").icon("plus").primary(),
@@ -830,7 +949,15 @@ impl Main {
             .flex_col()
             .flex_none()
             .gap(px(10.))
-            .child(div().flex().justify_end().child(new));
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .justify_end()
+                    .child(history)
+                    .child(new),
+            )
+            .children(builds_error.map(|e| problem(&e)));
         list = list.children(error.clone().map(|e| problem(&e)));
         let Some(releases) = releases else {
             return list
@@ -923,6 +1050,7 @@ impl Main {
                         ago(release.published_at.or(Some(release.created_at)))
                     )))
                     .children(publish)
+                    .children(self.release_tools(index, name, &release, cx))
                     .child(open),
             );
             if let Some(body) = release.body.as_deref().filter(|b| !b.is_empty()) {
@@ -951,7 +1079,13 @@ impl Main {
                         "{} · {} downloads",
                         bytes(asset.size),
                         asset.download_count
-                    ))),
+                    )))
+                    .child(self.delete_asset(
+                        index * 1000 + asset_index,
+                        name,
+                        asset,
+                        cx,
+                    )),
                 );
             }
             list = list.child(entry);
@@ -1160,15 +1294,46 @@ impl Main {
                     }
                     let Some(log) = &log else { continue };
                     jobs_card = jobs_card.child(match (&log.value, &log.error) {
-                        (Some(text), _) => {
-                            // The end of a log is where it went wrong.
+                        (Some(output), _) => {
+                            let text = &output.tail;
                             let lines: Vec<&str> = text.lines().collect();
                             let start = lines.len().saturating_sub(400);
-                            let shown = lines[start..].join("\n");
+                            let active = job.status != "completed" && run.state().active();
+                            let shown = if active {
+                                lines[start..]
+                                    .iter()
+                                    .rev()
+                                    .copied()
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            } else {
+                                lines[start..].join("\n")
+                            };
+                            let start = start + output.earlier;
+                            let failures = output.failures.clone();
+                            let errors = self.small(
+                                ("log-errors", index),
+                                "Jump to errors",
+                                cx,
+                                move |this, _, cx| {
+                                    this.report(
+                                        super::tools::Report::Text(
+                                            "Failure context".into(),
+                                            failures.clone(),
+                                        ),
+                                        cx,
+                                    )
+                                },
+                            );
                             let all = text.clone();
                             let copy = self.button(
                                 ("copy-log", index),
-                                Btn::new("Copy whole log").icon("copy"),
+                                Btn::new(if output.earlier > 0 {
+                                    "Copy last 1,500 lines"
+                                } else {
+                                    "Copy whole log"
+                                })
+                                .icon("copy"),
                                 cx,
                                 move |this, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(all.clone()));
@@ -1180,7 +1345,17 @@ impl Main {
                                 .flex_col()
                                 .gap(px(6.))
                                 .pl(px(28.))
-                                .child(div().flex().child(copy))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .child(copy)
+                                        .child(errors)
+                                        .when(active, |d| {
+                                            d.child(faint("Newest first · refreshes every 10s"))
+                                        }),
+                                )
                                 .when(start > 0, |d| {
                                     d.child(faint(format!("{start} earlier lines not shown")))
                                 })
@@ -1191,6 +1366,9 @@ impl Main {
                                         .bg(rgba(t.raise))
                                         .child(shown),
                                 )
+                        }
+                        (None, Some(_)) if run.state().active() => {
+                            muted("Following steps · waiting for GitHub to publish log output…")
                         }
                         (None, Some(error)) => problem(error),
                         _ => busy(),
@@ -1209,6 +1387,7 @@ impl Main {
             .p(px(14.))
             .overflow_y_scroll()
             .child(header)
+            .children(self.pending_deployments(&run, cx))
             .child(jobs_card);
         if !artifacts.is_empty() || artifacts_error.is_some() {
             let mut list =

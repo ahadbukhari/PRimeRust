@@ -181,6 +181,53 @@ impl Main {
                 .gap(px(12.))
                 .children(stats),
         );
+        let mut attention = self.store.loaded_items();
+        attention.retain(|p| {
+            p.kind == ItemKind::PullRequest && p.state == ItemState::Open && !p.is_draft
+        });
+        let stale = chrono::Utc::now() - chrono::Duration::days(3);
+        for (i, heading) in [
+            "Failing CI",
+            "Blocked by conflicts or requested changes",
+            "Reviews waiting · inactive for 3 days",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let found: Vec<_> = attention
+                .iter()
+                .filter(|p| match i {
+                    0 => p.ci == CiStatus::Failure,
+                    1 => p.mergeable == "CONFLICTING" || p.review == ReviewStatus::ChangesRequested,
+                    _ => {
+                        p.updated_at.is_some_and(|t| t < stale)
+                            && (p.review == ReviewStatus::ReviewRequired
+                                || self
+                                    .store
+                                    .pulls
+                                    .get(&PrFilter::ReviewRequested)
+                                    .is_some_and(|l| l.items.iter().any(|v| v.id == p.id)))
+                    }
+                })
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            let mut section = card().flex_none().pb(px(6.)).child(label(format!(
+                "{} · {}",
+                heading.to_uppercase(),
+                found.len()
+            )));
+            for (j, p) in found.into_iter().take(8).enumerate() {
+                section = section.child(self.item_row(
+                    ("needs-attention", i * 10 + j),
+                    p.clone(),
+                    cx,
+                    true,
+                ));
+            }
+            body = body.child(section);
+        }
         let sections = [
             (
                 "Waiting for your review",
@@ -440,6 +487,7 @@ impl Main {
                     .child(div().flex_1().child(title("Repositories")))
                     .child(owner_pick)
                     .child(sort)
+                    .child(self.new_repo_button(cx))
                     .child(div().w(px(280.)).child(Input::new(&self.fields.search))),
             )
             .child(list)
@@ -453,7 +501,7 @@ impl Main {
         }
         let login = self.store.viewer.as_ref().map(|v| v.login.clone());
         let create = login.map(|login| {
-            let url = format!("https://github.com/{login}?tab=projects");
+            let url = format!("https://{}/{login}?tab=projects", crate::github::web_host());
             self.button(
                 "new-project",
                 Btn::new("Create on GitHub").icon("open").primary(),
@@ -697,6 +745,7 @@ impl Main {
             .min_h_0()
             .gap(px(8.))
             .children(error.map(|e| problem(&e)))
+            .child(self.project_adders(id, cx))
             .child(row)
             .into_any_element()
     }
@@ -733,6 +782,13 @@ impl Main {
             row
         });
         let pressed = card.id.clone();
+        let project = match &self.location.selection {
+            crate::app::state::Selection::Project(id) => Some(id.clone()),
+            _ => None,
+        };
+        let tools = project
+            .filter(|_| choosing)
+            .map(|project| self.card_tools(index, &project, &card.id, cx));
         let item = card.item;
         let dragged = DraggedCard {
             id: card.id,
@@ -791,6 +847,7 @@ impl Main {
                 ),
         )
         .children(choices)
+        .children(tools)
         .into_any_element()
     }
 

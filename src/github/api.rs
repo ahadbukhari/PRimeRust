@@ -307,20 +307,38 @@ impl Client {
         if let Some(sha) = &item.head_sha {
             payload["sha"] = json!(sha);
         }
-        let path = format!("/repos/{}/pulls/{}/merge", item.repo, item.number);
-        self.send(Request::new("PUT", path).body(payload)).map(drop)
+        let path = format!("/repos/{}/pulls/{}", item.repo, item.number);
+        if self.get(path.clone())?["stack"].is_null() {
+            return self
+                .send(Request::new("PUT", format!("{path}/merge")).body(payload))
+                .map(drop);
+        }
+        // GitHub merges a stack in the background, so ask until it says how that went.
+        let path = format!("{path}/merge-async");
+        let mut answer = self.json(Request::new("PUT", path.clone()).body(payload))?;
+        let uuid = text(&answer["details"]["uuid"]);
+        for _ in 0..30 {
+            match answer["status"].as_str() {
+                Some("merged" | "enqueued") => return Ok(()),
+                Some("pending") => std::thread::sleep(std::time::Duration::from_secs(2)),
+                _ => {
+                    let why = answer["details"]["message"].as_str();
+                    return Err(api_error(
+                        why.unwrap_or("GitHub could not merge the stack."),
+                    ));
+                }
+            }
+            answer = self.get(format!("{path}/{uuid}"))?;
+        }
+        Err(api_error(
+            "GitHub is still merging the stack. Refresh in a moment.",
+        ))
     }
 
     pub fn set_state(&self, item: &WorkItem, open: bool) -> Result<()> {
         let path = format!("/repos/{}/issues/{}", item.repo, item.number);
         let state = if open { "open" } else { "closed" };
         self.send(Request::new("PATCH", path).body(json!({ "state": state })))
-            .map(drop)
-    }
-
-    pub fn create_issue(&self, repo: &str, title: &str, body: &str) -> Result<()> {
-        let path = format!("/repos/{repo}/issues");
-        self.send(Request::new("POST", path).body(json!({ "title": title, "body": body })))
             .map(drop)
     }
 
@@ -677,6 +695,13 @@ impl Client {
             .map(drop)
     }
 
+    pub fn mute_thread(&self, id: &str) -> Result<()> {
+        self.notification_request(
+            Request::new("PUT", format!("{}/subscription", Self::thread_path(id)?))
+                .body(json!({"ignored":true})),
+        )
+        .map(drop)
+    }
     pub fn mark_done(&self, id: &str) -> Result<()> {
         self.notification_request(Request::new("DELETE", Self::thread_path(id)?))
             .map(drop)
@@ -901,6 +926,12 @@ impl Client {
             .map_err(|_| api_error("Unexpected response from GitHub."))
     }
 
+    pub fn builds(&self, repo: &str) -> Result<Vec<Run>> {
+        self.listed(
+            format!("/repos/{repo}/actions/runs?event=release&per_page=100"),
+            "workflow_runs",
+        )
+    }
     pub fn runs(&self, repo: &str, limit: usize) -> Result<Vec<Run>> {
         self.listed(
             format!("/repos/{repo}/actions/runs?per_page={limit}"),
@@ -930,15 +961,14 @@ impl Client {
     }
 
     /// The end of a job's log.
-    pub fn job_log(&self, job: i64, repo: &str) -> Result<String> {
+    pub fn job_log(&self, job: i64, repo: &str) -> Result<JobLog> {
         // The redirect to the log's own host is followed without the token.
         let body = self.send(Request::new(
             "GET",
             format!("/repos/{repo}/actions/jobs/{job}/logs"),
         ))?;
         let text = String::from_utf8_lossy(&body);
-        let lines: Vec<&str> = text.lines().collect();
-        Ok(lines[lines.len().saturating_sub(1500)..].join("\n"))
+        Ok(JobLog::new(&text))
     }
 
     pub fn artifacts(&self, run: i64, repo: &str) -> Result<Vec<Artifact>> {

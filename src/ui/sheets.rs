@@ -17,6 +17,13 @@ type Line = Entity<InputState>;
 type Area = Entity<TextareaState>;
 type Action = Rc<dyn Fn(&mut Main, &mut Context<Main>)>;
 
+/// What the edit dialog is rewriting.
+#[derive(Clone)]
+pub enum EditTarget {
+    Body(Box<WorkItem>),
+    Comment(CommentKind, String),
+}
+
 pub struct Sheet {
     pub error: Option<String>,
     kind: Kind,
@@ -26,6 +33,7 @@ pub struct Sheet {
 }
 
 enum Kind {
+    Report(super::tools::Report),
     Merge {
         item: WorkItem,
         auto: bool,
@@ -44,10 +52,21 @@ enum Kind {
         preview: bool,
         comparison: Load<Comparison>,
         suggested: (String, String),
+        draft_key: String,
     },
     Issue {
         repo: String,
         title: Line,
+        body: Area,
+        labels: Vec<String>,
+        assignees: Vec<String>,
+        milestone: Option<i64>,
+        /// The template picked, by its place in the form.
+        template: Option<usize>,
+    },
+    Form(super::form::Form),
+    Edit {
+        target: EditTarget,
         body: Area,
     },
     Release {
@@ -117,6 +136,15 @@ fn words(field: &Area, cx: &App) -> String {
     field.read(cx).value().trim().to_string()
 }
 
+fn toggle(chosen: &mut Vec<String>, name: &str) {
+    match chosen.iter().position(|c| c == name) {
+        Some(at) => {
+            chosen.remove(at);
+        }
+        None => chosen.push(name.into()),
+    }
+}
+
 fn field(name: &str, control: impl IntoElement) -> Div {
     div()
         .flex()
@@ -127,6 +155,9 @@ fn field(name: &str, control: impl IntoElement) -> Div {
 }
 
 impl Main {
+    pub(super) fn report(&mut self, r: super::tools::Report, cx: &mut Context<Self>) {
+        self.show_sheet(Kind::Report(r), vec![], cx);
+    }
     fn show_sheet(&mut self, kind: Kind, watch: Vec<Subscription>, cx: &mut Context<Self>) -> u64 {
         self.sheet_serial += 1;
         self.menu = None;
@@ -148,7 +179,7 @@ impl Main {
             .map(|s| &mut s.kind)
     }
 
-    fn sheet_failed(&mut self, message: impl Into<String>) {
+    pub(super) fn sheet_failed(&mut self, message: impl Into<String>) {
         if let Some(sheet) = &mut self.sheet {
             sheet.error = Some(message.into());
         }
@@ -290,6 +321,7 @@ impl Main {
                 preview: false,
                 comparison: Load::default(),
                 suggested: Default::default(),
+                draft_key: String::new(),
             },
             Vec::new(),
             cx,
@@ -299,6 +331,86 @@ impl Main {
         }
     }
 
+    /// The new pull request dialog with both branches already chosen.
+    pub(super) fn open_pull_between(
+        &mut self,
+        repo: String,
+        from: String,
+        with: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_pull_request(Some(repo), window, cx);
+        if let Some(Sheet {
+            kind: Kind::Pull { base, head, .. },
+            ..
+        }) = &mut self.sheet
+        {
+            (*base, *head) = (from, with);
+        }
+        self.compare_branches(cx);
+    }
+
+    pub(super) fn sheet_form(&mut self) -> Option<&mut super::form::Form> {
+        match &mut self.sheet {
+            Some(Sheet {
+                kind: Kind::Form(form),
+                ..
+            }) => Some(form),
+            _ => None,
+        }
+    }
+
+    fn save_description(&mut self, key: String, mut title: String, mut body: String) {
+        if let Some(Sheet {
+            kind: Kind::Pull { suggested, .. },
+            ..
+        }) = &self.sheet
+        {
+            if title == suggested.0 {
+                title.clear()
+            }
+            if body == suggested.1 {
+                body.clear()
+            }
+        }
+        self.save_note(key, title, body);
+    }
+    fn watch_description(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = &mut self.sheet else { return };
+        let (title, body) = match &sheet.kind {
+            Kind::Pull { title, body, .. } | Kind::Issue { title, body, .. } => {
+                (title.clone(), body.clone())
+            }
+            _ => return,
+        };
+        sheet._watch.clear();
+        let (a, b) = self
+            .store
+            .personal
+            .notes
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        super::set_text(&title, &a, window, cx);
+        super::set_area(&body, &b, window, cx);
+        let body2 = body.clone();
+        let key2 = key.clone();
+        sheet._watch.push(cx.observe(&title, move |this, t, cx| {
+            this.save_description(
+                key2.clone(),
+                t.read(cx).value().to_string(),
+                body2.read(cx).value().to_string(),
+            )
+        }));
+        sheet._watch.push(cx.observe(&body, move |this, b, cx| {
+            this.save_description(
+                key.clone(),
+                title.read(cx).value().to_string(),
+                b.read(cx).value().to_string(),
+            )
+        }));
+    }
     fn pick_repo(&mut self, name: String, cx: &mut Context<Self>) {
         let default = self
             .store
@@ -322,6 +434,7 @@ impl Main {
             head.clear();
             *comparison = Load::default();
         }
+
         self.load_branches(&name, cx);
         // Branches that are already known are offered at once.
         self.branches_arrived(&name, cx);
@@ -396,12 +509,16 @@ impl Main {
             return;
         }
         let (serial, repo, base, head) = (*serial, repo.clone(), base.clone(), head.clone());
-        let asked = (base.clone(), head.clone());
+        let asked = (base.clone(), head.clone(), repo.clone());
         self.fetch(
             cx,
-            move |c| c.compare(&base, &head, &repo),
+            move |c| {
+                let comparison = c.compare(&base, &head, &repo)?;
+                Ok((comparison, c.pull_template(&repo)))
+            },
             move |this, result, cx| {
                 let Some(Kind::Pull {
+                    repo: Some(current),
                     base,
                     head,
                     comparison,
@@ -413,12 +530,17 @@ impl Main {
                 else {
                     return;
                 };
-                if (base.as_str(), head.as_str()) != (asked.0.as_str(), asked.1.as_str()) {
+                if *current != asked.2
+                    || (base.as_str(), head.as_str()) != (asked.0.as_str(), asked.1.as_str())
+                {
                     return;
                 }
                 // A title and description are suggested only over what was suggested before.
                 if let Ok(found) = &result {
-                    let next = found.suggestion(head);
+                    let mut next = found.0.suggestion(head);
+                    if let Some(template) = &found.1 {
+                        next.1 = template.clone();
+                    }
                     let (title, body) = (title.clone(), body.clone());
                     let previous = std::mem::replace(suggested, next.clone());
                     let handle = cx.active_window();
@@ -434,7 +556,7 @@ impl Main {
                         });
                     });
                 }
-                comparison.finish(result);
+                comparison.finish(result.map(|v| v.0));
             },
         );
     }
@@ -447,7 +569,60 @@ impl Main {
     ) {
         let title = line("Title", "", window, cx);
         let body = area("Description (Markdown)", window, cx);
-        self.show_sheet(Kind::Issue { repo, title, body }, Vec::new(), cx);
+        let key = format!("issue:{repo}");
+        self.load_issue_form(&repo, cx);
+        self.show_sheet(
+            Kind::Issue {
+                repo,
+                title,
+                body,
+                labels: Vec::new(),
+                assignees: Vec::new(),
+                milestone: None,
+                template: None,
+            },
+            Vec::new(),
+            cx,
+        );
+        self.watch_description(key, window, cx);
+    }
+
+    /// The labels, people, milestones and templates a new issue can take.
+    fn load_issue_form(&mut self, repo: &str, cx: &mut Context<Self>) {
+        let entry = self.store.issue_forms.entry(repo.to_string()).or_default();
+        if self.demo {
+            entry.finish(Ok(crate::demo::issue_form()));
+            return;
+        }
+        if entry.loading {
+            return;
+        }
+        // Read again each time: labels and milestones change.
+        entry.loading = true;
+        let (key, repo) = (repo.to_string(), repo.to_string());
+        self.fetch(
+            cx,
+            move |c| c.issue_form(&repo),
+            move |this, result, _| {
+                this.store
+                    .issue_forms
+                    .entry(key)
+                    .or_default()
+                    .finish(result)
+            },
+        );
+    }
+
+    pub(super) fn open_edit(
+        &mut self,
+        target: EditTarget,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = area("Markdown", window, cx);
+        super::set_area(&body, text, window, cx);
+        self.show_sheet(Kind::Edit { target, body }, Vec::new(), cx);
     }
 
     pub(super) fn open_new_release(
@@ -681,12 +856,27 @@ impl Main {
         );
     }
 
+    pub(super) fn open_form(&mut self, form: super::form::Form, cx: &mut Context<Self>) {
+        self.show_sheet(Kind::Form(form), Vec::new(), cx);
+    }
+
+    pub(super) fn pick_answer(&mut self, serial: u64, field: usize, value: String) {
+        if let Some(Kind::Form(form)) = self.sheet_kind(serial) {
+            form.choose(field, value);
+        }
+    }
+
     // Doing
 
     fn submit_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sheet) = &mut self.sheet else { return };
         sheet.error = None;
         match &sheet.kind {
+            Kind::Report(_) => self.sheet = None,
+            Kind::Form(form) => {
+                let (answers, submit) = (form.answers(cx), form.submit.clone());
+                submit(self, answers, cx);
+            }
             Kind::Merge {
                 item,
                 auto,
@@ -753,15 +943,17 @@ impl Main {
                 if self.writing {
                     return;
                 }
+                let key = format!("pull:{repo}:{base}:{head}");
                 self.writing = true;
                 self.fetch(
                     cx,
                     move |c| c.create_pull_request(&repo, &title, &head, &base, &body, draft),
-                    |this, result, cx| {
+                    move |this, result, cx| {
                         this.writing = false;
                         match result {
                             Ok(item) => {
                                 this.sheet = None;
+                                this.save_note(key, String::new(), String::new());
                                 this.toast("Pull request created.", cx);
                                 this.open(Route::Item(Box::new(item)), cx);
                                 this.refresh(false, cx);
@@ -771,20 +963,52 @@ impl Main {
                     },
                 );
             }
-            Kind::Issue { repo, title, body } => {
-                let (repo, title, body) = (repo.clone(), value(title, cx), words(body, cx));
-                if title.is_empty() {
+            Kind::Issue {
+                repo,
+                title,
+                body,
+                labels,
+                assignees,
+                milestone,
+                ..
+            } => {
+                let repo = repo.clone();
+                let issue = NewIssue {
+                    title: value(title, cx),
+                    body: words(body, cx),
+                    labels: labels.clone(),
+                    assignees: assignees.clone(),
+                    milestone: *milestone,
+                };
+                if issue.title.is_empty() {
                     return self.sheet_failed("Give the issue a title.");
                 }
                 let name = repo.clone();
                 self.write(
                     cx,
                     "Issue created.",
-                    move |c| c.create_issue(&repo, &title, &body),
+                    move |c| c.create_issue(&repo, &issue),
                     move |this, cx| {
+                        this.save_note(format!("issue:{name}"), String::new(), String::new());
                         this.load_repo_tab(&name, true, cx);
                         this.refresh(false, cx);
                     },
+                );
+            }
+            Kind::Edit { target, body } => {
+                let (target, text) = (target.clone(), words(body, cx));
+                if text.is_empty() && matches!(target, EditTarget::Comment(..)) {
+                    return self.sheet_failed("A comment can’t be empty.");
+                }
+                let id = self.diff.item.clone();
+                self.write(
+                    cx,
+                    "Saved.",
+                    move |c| match &target {
+                        EditTarget::Body(item) => c.set_body(item, &text),
+                        EditTarget::Comment(kind, comment) => c.edit_comment(*kind, comment, &text),
+                    },
+                    move |this, cx| this.load_detail(&id, true, cx),
                 );
             }
             Kind::Release {
@@ -945,12 +1169,15 @@ impl Main {
                     move |this, cx| {
                         this.drafts.remove(&id);
                         this.save_drafts();
-                        let field = this.fields.comment.clone();
-                        cx.defer(move |cx| {
-                            let _ = handle.update(cx, |_, window, cx| {
-                                super::set_area(&field, "", window, cx)
+                        this.save_note(format!("comment:{id}"), String::new(), String::new());
+                        if this.diff.item == id {
+                            let field = this.fields.comment.clone();
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    super::set_area(&field, "", window, cx)
+                                });
                             });
-                        });
+                        }
                         this.load_detail(&id, true, cx);
                         this.refresh(false, cx);
                     },
@@ -968,14 +1195,36 @@ impl Main {
 
     pub(super) fn sheet_window(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let t = th();
+        if let Kind::Pull {
+            repo: Some(repo),
+            base,
+            head,
+            suggested,
+            draft_key,
+            ..
+        } = &mut self.sheet.as_mut()?.kind
+        {
+            let key = format!("pull:{repo}:{base}:{head}");
+            if !head.is_empty() && *draft_key != key {
+                *draft_key = key.clone();
+                *suggested = Default::default();
+                self.watch_description(key, window, cx);
+            }
+        }
         let mut sheet = self.sheet.take()?;
         let serial = sheet.serial;
         let (head, body, button, danger) = self.sheet_content(&mut sheet.kind, serial, cx);
         let error = sheet.error.clone();
+        let width = match &sheet.kind {
+            Kind::Report(_) => 860.,
+            Kind::Form(form) if form.tall => 860.,
+            _ => 600.,
+        };
+        let is_report = matches!(sheet.kind, Kind::Report(_));
         self.sheet = Some(sheet);
         let cancel = self.button(
             "sheet-cancel",
@@ -1008,7 +1257,7 @@ impl Main {
                 .occlude()
                 .child(
                     card()
-                        .w(px(600.))
+                        .w(px(width))
                         .max_h(relative(0.9))
                         .shadow_lg()
                         .child(div().px(px(18.)).pt(px(16.)).child(title(&head)))
@@ -1035,7 +1284,7 @@ impl Main {
                                 .py(px(12.))
                                 .border_t_1()
                                 .border_color(rgba(t.line))
-                                .child(cancel)
+                                .when(!is_report, |d| d.child(cancel))
                                 .child(submit),
                         ),
                 )
@@ -1054,6 +1303,12 @@ impl Main {
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut danger = false;
         let (head, button): (String, String) = match kind {
+            Kind::Report(report) => (self.report_content(report, &mut rows, cx), "Done".into()),
+            Kind::Form(form) => {
+                rows.extend(self.form_rows(form, serial, cx));
+                danger = form.danger;
+                (form.title.clone(), form.button.clone())
+            }
             Kind::Merge {
                 item,
                 auto,
@@ -1280,9 +1535,114 @@ impl Main {
                     },
                 )
             }
-            Kind::Issue { repo, title, body } => {
+            Kind::Issue {
+                repo,
+                title,
+                body,
+                labels,
+                assignees,
+                milestone,
+                template,
+            } => {
+                let load = self.store.issue_forms.get(repo.as_str());
+                let loading = load.is_some_and(|l| l.loading);
+                let error = load.and_then(|l| l.error.clone());
+                let form = load.and_then(|l| l.value.clone()).unwrap_or_default();
+                let wrapped = || div().flex().flex_wrap().gap(px(6.));
+                if !form.templates.is_empty() {
+                    let mut row = wrapped();
+                    for (index, found) in form.templates.iter().enumerate() {
+                        let found = found.clone();
+                        let button = Btn::new(found.name.clone()).on(*template == Some(index));
+                        row = row.child(self.button(
+                            ("template", index),
+                            button,
+                            cx,
+                            move |this, window, cx| {
+                                if let Some(Kind::Issue {
+                                    title,
+                                    body,
+                                    labels,
+                                    assignees,
+                                    template,
+                                    ..
+                                }) = this.sheet_kind(serial)
+                                {
+                                    *template = Some(index);
+                                    *labels = found.labels.clone();
+                                    *assignees = found.assignees.clone();
+                                    super::set_text(title, &found.title, window, cx);
+                                    super::set_area(body, &found.body, window, cx);
+                                }
+                            },
+                        ));
+                    }
+                    rows.push(field("TEMPLATE", row).into_any_element());
+                }
                 rows.push(field("TITLE", Input::new(title)).into_any_element());
                 rows.push(field("DESCRIPTION", Textarea::new(body).h(px(160.))).into_any_element());
+                if loading && form.labels.is_empty() && form.assignees.is_empty() {
+                    rows.push(busy().into_any_element());
+                }
+                if let Some(error) = error {
+                    rows.push(problem(&error).into_any_element());
+                }
+                if !form.labels.is_empty() {
+                    let mut row = wrapped();
+                    for (index, (name, color)) in form.labels.iter().enumerate() {
+                        let (name, on) = (name.clone(), labels.contains(name));
+                        let chip = label_chip(&name, color);
+                        row = row.child(
+                            self.pressable(("issue-label", index), cx, move |this, _, _| {
+                                if let Some(Kind::Issue { labels, .. }) = this.sheet_kind(serial) {
+                                    toggle(labels, &name);
+                                }
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .when(on, |d| d.child(icon("check", 12., t.text)))
+                            .child(chip),
+                        );
+                    }
+                    rows.push(field("LABELS", row).into_any_element());
+                }
+                if !form.assignees.is_empty() {
+                    let mut row = wrapped();
+                    for (index, login) in form.assignees.iter().enumerate() {
+                        let (login, on) = (login.clone(), assignees.contains(login));
+                        row = row.child(self.button(
+                            ("issue-assignee", index),
+                            Btn::new(login.clone()).on(on),
+                            cx,
+                            move |this, _, _| {
+                                if let Some(Kind::Issue { assignees, .. }) = this.sheet_kind(serial)
+                                {
+                                    toggle(assignees, &login);
+                                }
+                            },
+                        ));
+                    }
+                    rows.push(field("ASSIGNEES", row).into_any_element());
+                }
+                if !form.milestones.is_empty() {
+                    let mut row = wrapped();
+                    for (index, (number, name)) in form.milestones.iter().enumerate() {
+                        let (number, on) = (*number, *milestone == Some(*number));
+                        row = row.child(self.button(
+                            ("issue-milestone", index),
+                            Btn::new(name.clone()).on(on),
+                            cx,
+                            move |this, _, _| {
+                                if let Some(Kind::Issue { milestone, .. }) = this.sheet_kind(serial)
+                                {
+                                    *milestone = (!on).then_some(number);
+                                }
+                            },
+                        ));
+                    }
+                    rows.push(field("MILESTONE", row).into_any_element());
+                }
                 (format!("New issue in {repo}"), "Create issue".into())
             }
             Kind::Release {
@@ -1495,6 +1855,14 @@ impl Main {
             Kind::Rename { title, .. } => {
                 rows.push(Input::new(title).into_any_element());
                 ("Edit title".into(), "Save".into())
+            }
+            Kind::Edit { target, body } => {
+                rows.push(Textarea::new(body).h(px(260.)).into_any_element());
+                let head = match target {
+                    EditTarget::Body(_) => "Edit description",
+                    EditTarget::Comment(..) => "Edit comment",
+                };
+                (head.into(), "Save".into())
             }
             Kind::Review {
                 item,
